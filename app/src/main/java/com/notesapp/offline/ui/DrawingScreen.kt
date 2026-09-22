@@ -112,6 +112,10 @@ fun DrawingScreen(
             onSave(null)
             return
         }
+        if (strokes.value.isEmpty() && !backgroundCleared) {
+            onSave(initialPngBase64)
+            return
+        }
         val bitmap = rasterize(
             strokes = strokes.value,
             size = canvasSizePx,

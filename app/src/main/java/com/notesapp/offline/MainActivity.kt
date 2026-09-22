@@ -288,7 +288,12 @@ private fun NotesApp(
         if (unlocked) {
             val targetId = resolvedNoteId
             screen = if (targetId != null) {
-                Screen.Edit(targetId)
+                val targetNote = resolvedNote?.takeIf { it.id == targetId } ?: notesViewModel.getNote(targetId)
+                if (targetNote != null && !targetNote.drawingPngBase64.isNullOrBlank()) {
+                    Screen.Drawing(targetId)
+                } else {
+                    Screen.Edit(targetId)
+                }
             } else {
                 Screen.List
             }
@@ -347,7 +352,7 @@ private fun NotesApp(
             )
         }
         is Screen.Drawing -> {
-            val note = notesViewModel.getNote(s.noteId)
+            val note = notesViewModel.getNote(s.noteId) ?: resolvedNote?.takeIf { it.id == s.noteId }
             DrawingScreen(
                 initialPngBase64 = note?.drawingPngBase64,
                 isDarkTheme = isDarkTheme,
