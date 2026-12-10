@@ -40,6 +40,7 @@ import com.notesapp.offline.data.DeletePeekConfig
 import com.notesapp.offline.data.DeletePeekMemory
 import com.notesapp.offline.data.MagicRepository
 import com.notesapp.offline.data.MagicStore
+import androidx.compose.ui.platform.LocalContext
 import com.notesapp.offline.ui.theme.AccentA
 import com.notesapp.offline.ui.theme.AccentB
 import com.notesapp.offline.ui.theme.GlassRadius
@@ -73,6 +74,17 @@ fun DeletePeekScreen(
             repo.updateDeletePeek(newConfig)
         }
     }
+
+    // Delete Peek's push half needs POST_NOTIFICATIONS, which the app never
+    // asked for — on Android 13+ that meant the notification was posted to a
+    // channel the system drops. Ask at the moment the effect is switched on.
+    val context = LocalContext.current
+    var permissionDenied by remember { mutableStateOf(false) }
+    val requestNotificationPermission = rememberNotificationPermissionRequest { granted ->
+        permissionDenied = !granted
+    }
+    val pushWillNotShow = config.enabled && config.localPushNotification &&
+        !NotificationPermission.isGranted(context)
 
     if (!loaded) return
 
@@ -154,8 +166,22 @@ fun DeletePeekScreen(
                 ToggleSwitch(
                     checked = config.enabled,
                     fgColor = fgColor,
-                    onToggle = { saveConfig(config.copy(enabled = it)) },
+                    onToggle = { enabled ->
+                        if (enabled) requestNotificationPermission()
+                        saveConfig(config.copy(enabled = enabled))
+                    },
                     modifier = Modifier.padding(start = 12.dp)
+                )
+            }
+
+            if (permissionDenied || pushWillNotShow) {
+                Text(
+                    "Notifications are off for Notes, so the push half of Delete Peek won't appear. " +
+                        "The Inject send still works. Turn notifications on for Notes in system settings to get the push.",
+                    color = AccentB,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp,
+                    modifier = Modifier.padding(top = 8.dp)
                 )
             }
 
