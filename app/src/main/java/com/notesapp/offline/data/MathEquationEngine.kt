@@ -16,11 +16,40 @@ package com.notesapp.offline.data
  */
 object MathEquationEngine {
 
+    /** What a note's text parsed to, plus the lines that were skipped. */
+    data class MathParse(
+        val values: List<Long>,
+        /** Lines that contain a digit but are not a whole number — "3.5",
+         *  "1,200", "Total: 12". These are silently skipped by the sum, which
+         *  is how a total could come out wrong with nothing to show for it;
+         *  the editor surfaces them instead. */
+        val ignored: List<String>
+    ) {
+        val hasIgnored: Boolean get() = ignored.isNotEmpty()
+    }
+
+    /** Parses every line into one operand, in order (so "1st"/"2nd"/... always
+     *  line up with the Nth NUMBER on screen, not the Nth line of text), and
+     *  reports the lines that looked numeric but were not whole numbers. */
+    fun parse(body: String): MathParse {
+        val values = ArrayList<Long>()
+        val ignored = ArrayList<String>()
+        for (raw in body.lines()) {
+            val line = raw.trim()
+            if (line.isEmpty()) continue
+            val value = line.toLongOrNull()
+            if (value != null) {
+                values.add(value)
+            } else if (line.any { it.isDigit() }) {
+                ignored.add(line)
+            }
+        }
+        return MathParse(values, ignored)
+    }
+
     /** Pulls the numeric value out of each line, in order, ignoring blank
-     *  or non-numeric lines entirely (so "1st"/"2nd"/... always lines up
-     *  with the Nth NUMBER on screen, not the Nth line of text). */
-    fun lineValues(body: String): List<Long> =
-        body.lines().mapNotNull { it.trim().toLongOrNull() }
+     *  or non-numeric lines entirely. */
+    fun lineValues(body: String): List<Long> = parse(body).values
 
     private fun ordinalToken(n: Int): String {
         val suffix = when {
