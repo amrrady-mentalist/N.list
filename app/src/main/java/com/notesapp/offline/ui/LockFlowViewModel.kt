@@ -53,13 +53,6 @@ class LockFlowViewModel(
      *  of just hard-cutting to the note list the instant the digit lands. */
     val unlocking: StateFlow<Boolean> = _unlocking.asStateFlow()
 
-    /**
-     * Synchronous callback invoked the instant an effect resolves a note,
-     * ensuring the note is pushed directly into NotesViewModel's memory cache
-     * before the screen transitions or renders.
-     */
-    var onNoteResolved: ((Note) -> Unit)? = null
-
     private val _lockBackgroundPath = MutableStateFlow<String?>(null)
     /** Path to the classic-lock background photo, if one's set in Magic
      *  Settings — read fresh every time the flow (re)starts via reset(). */
@@ -98,6 +91,12 @@ class LockFlowViewModel(
      *  result. Null once consumed/reset by [prepare]. */
     private var injectFetchDeferred: Deferred<String?>? = null
 
+    /** How many times the prefetch has been (re)started for the current PIN
+     *  attempt — one retry is allowed if the first one came back empty. */
+    private var injectPrefetchAttempts = 0
+
+
+
     /** Called by both PIN-entry paths (classic keypad's onPinKey, and the
      *  fake home screen's swipe handler) the moment their FIRST digit is
      *  entered/swiped — not on every digit, just the first, since that's
@@ -107,13 +106,45 @@ class LockFlowViewModel(
      *  block itself, so this is always a cheap, fire-and-forget call from
      *  the caller's perspective. */
     fun triggerInjectPrefetch() {
-        if (injectFetchDeferred != null) return // already in flight for this PIN attempt
-        injectFetchDeferred = viewModelScope.async(Dispatchers.IO) {
-            val store = magicRepo.load()
-            val url = store.apiUrl
-            if (!store.injectModeOn || url.isNullOrBlank()) return@async null
-            injectApiClient.fetchValue(url)
+        val inFlight = injectFetchDeferred
+        if (inFlight != null) {
+            // Still running: leave it alone, it is already the head start.
+            if (!inFlight.isCompleted) return
+            // Finished with a value: nothing left to do for this attempt.
+            if (runCatching { inFlight.getCompleted() }.getOrNull() != null) return
+            // Finished empty (network hiccup, timeout, blank value). The old
+            // code kept this dead Deferred and returned early forever, so a
+            // deleted-and-retyped digit could never get a second chance.
+            if (injectPrefetchAttempts >= MAX_PREFETCH_ATTEMPTS) return
         }
+        injectPrefetchAttempts++
+        injectFetchDeferred = viewModelScope.async(Dispatchers.IO) {
+            runCatching {
+                val store = magicRepo.load()
+                val url = store.apiUrl
+                if (!store.injectModeOn || url.isNullOrBlank()) return@async null
+                injectApiClient.fetchValue(url)
+            }.getOrNull()
+        }
+    }
+
+    /**
+     * Waits for the Inject value that the reveal actually needs.
+     *
+     * Only called when the effect's text really contains `--value--` (or its
+     * force item is exactly that), so a reveal with no placeholder never waits
+     * at all. The prefetch started on the first PIN digit, so by the time the
+     * fourth lands it has usually finished; this bounds the remaining wait and
+     * makes one last direct attempt rather than silently substituting nothing.
+     */
+    private suspend fun awaitInjectValue(url: String?): String? {
+        if (url.isNullOrBlank()) return null
+        triggerInjectPrefetch()
+        val first = injectFetchDeferred?.let { withTimeoutOrNull(INJECT_FETCH_TIMEOUT_MS) { it.await() } }
+        if (first != null) return first
+        // The prefetch had the whole PIN entry and still isn't back — try once
+        // more directly, with the same short bound.
+        return withTimeoutOrNull(INJECT_RETRY_TIMEOUT_MS) { injectApiClient.fetchValue(url) }
     }
 
     fun onBlackoutDoubleTap() {
@@ -179,6 +210,8 @@ class LockFlowViewModel(
         _unlocked.value = false
         _unlocking.value = false
         injectFetchDeferred = null
+        injectPrefetchAttempts = 0
+        InjectRevealStatus.clear()
 
         val store = magicRepo.load()
         _lockBackgroundPath.value = store.lockBackgroundPath
@@ -212,12 +245,17 @@ class LockFlowViewModel(
 
     fun onPinKey(key: String) {
         when (key) {
-            "delete" -> _pinDigits.value = _pinDigits.value.dropLast(1)
+            "delete" -> {
+                _pinDigits.value = _pinDigits.value.dropLast(1)
+                // A deleted digit can be retyped; give the prefetch another go
+                // if the first attempt came back empty.
+                if (_pinDigits.value.isNotEmpty()) triggerInjectPrefetch()
+            }
             "empty" -> Unit
             else -> {
                 if (_pinDigits.value.length < 4) {
                     _pinDigits.value += key
-                    if (_pinDigits.value.length == 1) triggerInjectPrefetch()
+                    triggerInjectPrefetch()
                     if (_pinDigits.value.length == 4) resolvePin(_pinDigits.value)
                 }
             }
@@ -279,9 +317,18 @@ class LockFlowViewModel(
         // failed/timed out all collapse to the same "no value" outcome —
         // injectValue() strips the token either way, per Inject Mode's
         // documented off-behavior.
-        val injectedValue: String? = if (store.injectModeOn) {
-            withTimeoutOrNull(INJECT_FETCH_TIMEOUT_MS) { injectFetchDeferred?.await() }
+        val needsInjectValue = when (fx.type) {
+            EffectType.LIST -> fx.forceWord.trim() == INJECT_VALUE_TOKEN ||
+                fx.title.contains(INJECT_VALUE_TOKEN) ||
+                fx.items.any { it.contains(INJECT_VALUE_TOKEN) }
+            EffectType.WORD -> fx.title.contains(INJECT_VALUE_TOKEN) || fx.body.contains(INJECT_VALUE_TOKEN)
+            else -> false
+        }
+        val injectedValue: String? = if (store.injectModeOn && needsInjectValue) {
+            awaitInjectValue(store.apiUrl)
         } else null
+        // Only worth flagging when the reveal genuinely needed a value.
+        InjectRevealStatus.setValueMissing(needsInjectValue && store.injectModeOn && injectedValue == null)
         fun injectValue(text: String): String =
             if (injectedValue != null) text.replace(INJECT_VALUE_TOKEN, injectedValue)
             else text.replace(INJECT_VALUE_TOKEN, "")
@@ -347,7 +394,6 @@ class LockFlowViewModel(
                 // Force List resolves in-place on the notes home screen (Screen.List).
                 // Do NOT set _resolvedNoteId for LIST so it does not navigate away to Screen.Edit.
                 _resolvedNoteId.value = null
-                onNoteResolved?.invoke(note)
             }
             EffectType.WORD -> {
                 val target = lastDigits.toIntOrNull()
@@ -365,7 +411,6 @@ class LockFlowViewModel(
                 notesRepo.upsert(note)
                 _resolvedNote.value = note
                 _resolvedNoteId.value = note.id
-                onNoteResolved?.invoke(note)
             }
             else -> {
                 _resolvedNote.value = null
@@ -378,8 +423,17 @@ class LockFlowViewModel(
         const val UNLOCK_ANIM_MS = 180L
         /** How much longer resolveEffectFor() will wait for the Inject API
          *  fetch kicked off on the first PIN digit, on top of however long
-         *  the rest of PIN entry already took. Kept snappy to avoid stalling. */
-        const val INJECT_FETCH_TIMEOUT_MS = 1200L
+         *  the rest of PIN entry already took. The fetch itself allows 6 s
+         *  (InjectApiClient.TIMEOUT_MS); 1.2 s here used to cut it off and
+         *  silently drop the word. Only used when the text really contains
+         *  the placeholder, so a reveal that doesn't need it never waits. */
+        const val INJECT_FETCH_TIMEOUT_MS = 2500L
+
+        /** Bound on the one direct retry after the prefetch came back empty. */
+        const val INJECT_RETRY_TIMEOUT_MS = 2500L
+
+        /** One retry is enough: a second full PIN attempt re-arms anyway. */
+        const val MAX_PREFETCH_ATTEMPTS = 2
     }
 }
 
