@@ -117,9 +117,12 @@ fun MagicSettingsScreen(
     val injectApiClient = remember { InjectApiClient() }
     var injectTestResult by remember { mutableStateOf<InjectFetchDebugResult?>(null) }
     var injectTesting by remember { mutableStateOf(false) }
+    // True when there is a pre-restore snapshot to fall back to.
+    var snapshotAvailable by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         store = repo.load()
+        snapshotAvailable = backupRepo.hasSnapshot()
         loaded = true
     }
 
@@ -162,10 +165,12 @@ fun MagicSettingsScreen(
                 onSuccess = { summary ->
                     backupIsError = false
                     store = repo.load() // this screen's own copy — the restore just overwrote it on disk
+                    snapshotAvailable = backupRepo.hasSnapshot()
                     backupMessage = buildString {
                         append("Restored ${summary.noteCount} note${if (summary.noteCount == 1) "" else "s"} and ")
                         append("${summary.effectCount} effect${if (summary.effectCount == 1) "" else "s"}.")
                         if (summary.widgetNeedsRepick) append(" You'll need to re-pick your home screen widget.")
+                        if (summary.previousStateSnapshot != null) append(" Your previous notes were kept — Undo last restore puts them back.")
                     }
                 },
                 onFailure = { e ->
@@ -267,6 +272,29 @@ fun MagicSettingsScreen(
                         }
                         GlassPill("Restore backup", fgColor) {
                             importLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
+                        }
+                    }
+                    if (snapshotAvailable) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(top = 8.dp)
+                        ) {
+                            GlassPill("Undo last restore", fgColor) {
+                                scope.launch {
+                                    val result = runCatching { backupRepo.undoLastRestore() }
+                                    result.fold(
+                                        onSuccess = { summary ->
+                                            backupIsError = false
+                                            store = repo.load()
+                                            backupMessage = "Put back ${summary.noteCount} note${if (summary.noteCount == 1) "" else "s"} from before the restore."
+                                        },
+                                        onFailure = { e ->
+                                            backupIsError = true
+                                            backupMessage = e.message ?: "Couldn't undo that restore."
+                                        }
+                                    )
+                                }
+                            }
                         }
                     }
                     backupMessage?.let { msg ->

@@ -17,9 +17,17 @@ import kotlinx.coroutines.launch
 
 enum class NoteFilter { ALL, PINNED, CHECKLISTS, DRAWINGS, ARCHIVED }
 
+/**
+ * Filtering/search over the notes repository.
+ *
+ * This ViewModel no longer keeps its own copy of the notes: [NotesRepository]
+ * is the single source of truth (its `notes` StateFlow), and this combines it
+ * with the current filter and search query. That removes the old split where
+ * the lock flow wrote notes straight to the repository while this class held a
+ * separate in-memory list — the two could disagree until something forced a
+ * refresh, which is exactly the kind of bug a new screen would have inherited.
+ */
 class NotesViewModel(private val repo: NotesRepository) : ViewModel() {
-
-    private val _allNotes = MutableStateFlow<List<Note>>(emptyList())
 
     private val _filter = MutableStateFlow(NoteFilter.ALL)
     val filter: StateFlow<NoteFilter> = _filter.asStateFlow()
@@ -27,10 +35,16 @@ class NotesViewModel(private val repo: NotesRepository) : ViewModel() {
     private val _query = MutableStateFlow("")
     val query: StateFlow<String> = _query.asStateFlow()
 
-    private val _loaded = MutableStateFlow(false)
-    val loaded: StateFlow<Boolean> = _loaded.asStateFlow()
+    val loaded: StateFlow<Boolean> = repo.loaded
 
-    val notes: StateFlow<List<Note>> = combine(_allNotes, _filter, _query) { all, filter, query ->
+    /** Set when notes.json could not be read on load; the list screen shows it
+     *  instead of pretending the app is simply empty. */
+    val loadProblem: StateFlow<String?> = repo.loadProblem
+
+    /** Set when a save failed, so it can be reported rather than swallowed. */
+    val storageError: StateFlow<String?> = repo.storageError
+
+    val notes: StateFlow<List<Note>> = combine(repo.notes, _filter, _query) { all, filter, query ->
         val base = when (filter) {
             NoteFilter.ALL -> all.filterNot { it.archived }
             NoteFilter.PINNED -> all.filterNot { it.archived }.filter { it.pinned }
@@ -51,67 +65,33 @@ class NotesViewModel(private val repo: NotesRepository) : ViewModel() {
     }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     init {
-        refresh()
+        viewModelScope.launch { repo.ensureLoaded() }
     }
 
-    /** Public so screens that write to the repo directly (e.g. the magic
-     *  lock flow, which bypasses this ViewModel's in-memory cache on
-     *  purpose since it can run without one ever having been created for
-     *  this session) can force a reload once they're done. */
+    /** Kept for callers that used to force a reload (e.g. leaving Magic
+     *  Settings after a restore); now it just makes sure anything pending has
+     *  reached disk. */
     fun refresh() {
         viewModelScope.launch {
-            _allNotes.value = repo.loadAll()
-            _loaded.value = true
+            repo.ensureLoaded()
+            repo.flush()
         }
-    }
-
-    /**
-     * Synchronously inserts or updates a note into memory before any screen transition,
-     * ensuring zero delay, zero pop-in, and instant availability in the list and editor.
-     */
-    fun onNoteCreatedExternally(note: Note) {
-        val current = _allNotes.value
-        val idx = current.indexOfFirst { it.id == note.id }
-        _allNotes.value = if (idx >= 0) {
-            current.toMutableList().also { it[idx] = note }
-        } else {
-            listOf(note) + current
-        }
-        _loaded.value = true
     }
 
     fun setFilter(f: NoteFilter) { _filter.value = f }
     fun setQuery(q: String) { _query.value = q }
 
-    fun getNote(id: String): Note? = _allNotes.value.firstOrNull { it.id == id }
+    fun getNote(id: String): Note? = repo.getNote(id)
 
+    /** Updates memory immediately and schedules the disk write — no I/O on the
+     *  main thread, so this is safe to call on every keystroke. */
     fun save(note: Note) {
-        // Update in-memory state synchronously first (so getNote() and the
-        // list reflect the change immediately, even if the caller navigates
-        // away this same frame), then persist to disk in the background.
-        val updated = note.copy(updatedAt = System.currentTimeMillis())
-        val current = _allNotes.value
-        val idx = current.indexOfFirst { it.id == updated.id }
-        _allNotes.value = if (idx >= 0) {
-            current.toMutableList().also { it[idx] = updated }
-        } else {
-            listOf(updated) + current
-        }
-        viewModelScope.launch { repo.upsert(updated) }
+        repo.upsert(note.copy(updatedAt = System.currentTimeMillis()))
     }
 
-    fun delete(noteId: String) {
-        _allNotes.value = _allNotes.value.filterNot { it.id == noteId }
-        viewModelScope.launch { repo.delete(noteId) }
-    }
+    fun delete(noteId: String) = repo.delete(noteId)
 
-    fun deleteMany(noteIds: Set<String>) {
-        if (noteIds.isEmpty()) return
-        _allNotes.value = _allNotes.value.filterNot { it.id in noteIds }
-        viewModelScope.launch {
-            noteIds.forEach { repo.delete(it) }
-        }
-    }
+    fun deleteMany(noteIds: Set<String>) = repo.deleteMany(noteIds)
 
     fun togglePin(noteId: String) {
         val note = getNote(noteId) ?: return
@@ -120,17 +100,10 @@ class NotesViewModel(private val repo: NotesRepository) : ViewModel() {
 
     fun togglePinMany(noteIds: Set<String>) {
         if (noteIds.isEmpty()) return
-        val targetNotes = _allNotes.value.filter { it.id in noteIds }
-        val allPinned = targetNotes.all { it.pinned }
-        val newPinned = !allPinned
+        val targetNotes = repo.notes.value.filter { it.id in noteIds }
+        val newPinned = !(targetNotes.isNotEmpty() && targetNotes.all { it.pinned })
         val now = System.currentTimeMillis()
-        val updated = _allNotes.value.map { n ->
-            if (n.id in noteIds) n.copy(pinned = newPinned, updatedAt = now) else n
-        }
-        _allNotes.value = updated
-        viewModelScope.launch {
-            updated.filter { it.id in noteIds }.forEach { repo.upsert(it) }
-        }
+        targetNotes.forEach { save(it.copy(pinned = newPinned, updatedAt = now)) }
     }
 
     fun toggleArchive(noteId: String) {
@@ -140,17 +113,10 @@ class NotesViewModel(private val repo: NotesRepository) : ViewModel() {
 
     fun toggleArchiveMany(noteIds: Set<String>) {
         if (noteIds.isEmpty()) return
-        val targetNotes = _allNotes.value.filter { it.id in noteIds }
-        val allArchived = targetNotes.all { it.archived }
-        val newArchived = !allArchived
+        val targetNotes = repo.notes.value.filter { it.id in noteIds }
+        val newArchived = !(targetNotes.isNotEmpty() && targetNotes.all { it.archived })
         val now = System.currentTimeMillis()
-        val updated = _allNotes.value.map { n ->
-            if (n.id in noteIds) n.copy(archived = newArchived, updatedAt = now) else n
-        }
-        _allNotes.value = updated
-        viewModelScope.launch {
-            updated.filter { it.id in noteIds }.forEach { repo.upsert(it) }
-        }
+        targetNotes.forEach { save(it.copy(archived = newArchived, updatedAt = now)) }
     }
 
     fun setColor(noteId: String, color: NoteColor) {
@@ -163,9 +129,10 @@ class NotesViewModel(private val repo: NotesRepository) : ViewModel() {
         save(note.copy(checklist = checklist))
     }
 
-    fun saveDrawing(noteId: String, pngBase64: String?) {
-        val note = getNote(noteId) ?: return
-        save(note.copy(drawingPngBase64 = pngBase64))
+    /** Writes the drawing to its own PNG file (off the main thread) and points
+     *  the note at it. */
+    fun saveDrawing(noteId: String, pngBytes: ByteArray?) {
+        viewModelScope.launch { repo.saveDrawing(noteId, pngBytes) }
     }
 }
 

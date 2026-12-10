@@ -5,6 +5,7 @@ import android.app.NotificationManager
 import android.content.Context
 import android.os.Build
 import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import com.notesapp.offline.R
 
 /**
@@ -19,6 +20,7 @@ import com.notesapp.offline.R
 object DeletePeekMemory {
     /** The last deleted text/word captured from any note in memory. */
     var lastDeletedWord: String = ""
+        private set
 
     /** Notification Channel ID for Delete Peek push notifications. */
     private const val CHANNEL_ID = "magic_delete_peek_channel"
@@ -84,15 +86,44 @@ object DeletePeekMemory {
         }
     }
 
+    /**
+     * Hands back the captured word and clears it in the same step.
+     *
+     * This used to be a plain read of [lastDeletedWord], which meant the same
+     * word was re-sent on every later trigger for the rest of the session —
+     * a second volume press or a hand wave an hour later posted the old word
+     * again. Reading and clearing together makes each capture single-use.
+     */
+    fun takeDeletedWord(): String {
+        val word = lastDeletedWord
+        lastDeletedWord = ""
+        resetSession()
+        return word
+    }
+
+    fun peekDeletedWord(): String = lastDeletedWord
+
+    /** Clears everything, including any half-finished deletion run. Called
+     *  when a note editor session starts so a word captured in one note can't
+     *  leak into another. */
+    fun clearAll() {
+        lastDeletedWord = ""
+        resetSession()
+    }
+
     private fun resetSession() {
         buffer.clear()
         currentAnchorIndex = -1
         lastDeleteTimeMs = 0L
     }
 
-    fun showPushNotification(context: Context, word: String) {
-        if (word.isBlank()) return
-        val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+    fun showPushNotification(context: Context, word: String): Boolean {
+        if (word.isBlank()) return false
+        val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return false
+        // On Android 13+ this is false until the POST_NOTIFICATIONS runtime
+        // permission is granted — posting would silently do nothing, which is
+        // exactly how the push half of Delete Peek looked "broken".
+        if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return false
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
@@ -114,6 +145,9 @@ object DeletePeekMemory {
             .setAutoCancel(true)
             .build()
 
-        notificationManager.notify(NOTIFICATION_ID, notification)
+        return runCatching {
+            notificationManager.notify(NOTIFICATION_ID, notification)
+            true
+        }.getOrDefault(false)
     }
 }

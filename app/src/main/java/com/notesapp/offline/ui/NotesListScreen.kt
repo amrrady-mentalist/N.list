@@ -84,7 +84,10 @@ import android.hardware.SensorManager
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.platform.LocalContext
 import com.notesapp.offline.data.DeletePeekMemory
+import com.notesapp.offline.data.DrawingImages
+import com.notesapp.offline.data.DrawingStore
 import com.notesapp.offline.data.InjectApiClient
+import com.notesapp.offline.data.InjectOutbox
 import com.notesapp.offline.data.MagicStore
 import com.notesapp.offline.data.MagicRepository
 import com.notesapp.offline.data.Note
@@ -113,13 +116,13 @@ fun NotesListScreen(
     val notes by viewModel.notes.collectAsState()
     val filter by viewModel.filter.collectAsState()
     val query by viewModel.query.collectAsState()
+    val loadProblem by viewModel.loadProblem.collectAsState()
     val scope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
 
     var deletePeekEnabled by remember { mutableStateOf(false) }
     var magicStore by remember { mutableStateOf(MagicStore()) }
     val context = LocalContext.current
-    val injectApiClient = remember { InjectApiClient() }
 
     LaunchedEffect(deletePeekEnabled) {
         val s = magicRepo.load()
@@ -129,7 +132,9 @@ fun NotesListScreen(
 
     fun fireDeletePeekTrigger() {
         if (!deletePeekEnabled) return
-        val deletedWord = DeletePeekMemory.lastDeletedWord
+        // Takes the captured word and clears it, so one deletion is never sent
+        // again by a later trigger.
+        val deletedWord = DeletePeekMemory.takeDeletedWord()
         if (deletedWord.isBlank()) return
         val config = magicStore.deletePeek
         if (config.localPushNotification) {
@@ -137,7 +142,7 @@ fun NotesListScreen(
         }
         val url = magicStore.apiUrl
         if (config.sendToInject && magicStore.injectModeOn && !url.isNullOrBlank()) {
-            scope.launch { injectApiClient.sendValue(url, deletedWord) }
+            InjectOutbox.shared.send(url, deletedWord, "Deleted word")
         }
     }
 
@@ -187,6 +192,10 @@ fun NotesListScreen(
     var selectedNoteIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     val isSelectionMode = selectedNoteIds.isNotEmpty()
     val searchFocusRequester = remember { FocusRequester() }
+
+    // The long-press shortcut turns Delete Peek on without going through
+    // Settings, so it has to ask for the notification permission itself.
+    val requestNotificationPermission = rememberNotificationPermissionRequest { }
 
     val bgColor = if (isDarkTheme) Color.Black else Color.White
     val fgColor = if (isDarkTheme) Color.White else Color.Black
@@ -478,6 +487,7 @@ fun NotesListScreen(
                                     onClick = { viewModel.setFilter(f) },
                                     onLongClick = {
                                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        if (!deletePeekEnabled) requestNotificationPermission()
                                         scope.launch {
                                             val newStatus = magicRepo.toggleDeletePeek()
                                             deletePeekEnabled = newStatus
@@ -505,6 +515,18 @@ fun NotesListScreen(
                         }
                     }
                 }
+            }
+
+            loadProblem?.let { message ->
+                Text(
+                    text = message,
+                    color = Color(0xFFB3261E),
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 6.dp)
+                )
             }
 
             if (notes.isEmpty()) {
@@ -696,18 +718,8 @@ private fun NoteCard(
                 )
             }
 
-            note.drawingPngBase64?.let { b64 ->
-                val bmp = remember(b64) { decodeThumb(b64) }
-                if (bmp != null) {
-                    Image(
-                        bitmap = bmp.asImageBitmap(),
-                        contentDescription = null,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 6.dp, bottom = 8.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                    )
-                }
+            if (note.isDrawing) {
+                NoteDrawingThumbnail(note)
             }
 
             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -777,8 +789,9 @@ private fun NoteCard(
                     }
                 }
             } else if (note.body.isNotBlank()) {
+                val preview = remember(note.body, note.styleRuns) { richTextPreview(note.body, note.styleRuns) }
                 Text(
-                    text = richTextPreview(note.body, note.styleRuns),
+                    text = preview,
                     color = fgColor.copy(alpha = 0.56f),
                     fontSize = 13.sp,
                     maxLines = 5,
@@ -790,8 +803,35 @@ private fun NoteCard(
     }
 }
 
-private fun decodeThumb(base64: String) = runCatching {
-    val bytes = android.util.Base64.decode(base64, android.util.Base64.NO_WRAP)
-    android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-}.getOrNull()
+/**
+ * The card's drawing preview. Decoding happens off the main thread and only
+ * once per drawing (cached), instead of inside composition on every scroll
+ * pass — with a few large drawings that decode was the list's main source of
+ * dropped frames.
+ */
+@Composable
+private fun NoteDrawingThumbnail(note: Note) {
+    val context = LocalContext.current
+    var bitmap by remember(note.drawingFile, note.drawingPngBase64) {
+        mutableStateOf<android.graphics.Bitmap?>(null)
+    }
+    LaunchedEffect(note.drawingFile, note.drawingPngBase64) {
+        val name = note.drawingFile
+        bitmap = if (name != null) {
+            DrawingImages.load(DrawingStore.dirOf(context).resolve(name), reqWidth = 480)
+        } else {
+            DrawingImages.decodeBase64(note.drawingPngBase64)
+        }
+    }
+    bitmap?.let { bmp ->
+        Image(
+            bitmap = bmp.asImageBitmap(),
+            contentDescription = null,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 6.dp, bottom = 8.dp)
+                .clip(RoundedCornerShape(12.dp))
+        )
+    }
+}
 

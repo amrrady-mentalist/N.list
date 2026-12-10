@@ -9,13 +9,14 @@ import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
+import java.security.MessageDigest
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
 @Serializable
 private data class BackupManifest(
-    val formatVersion: Int = 1,
+    val formatVersion: Int = 2,
     val exportedAt: Long = System.currentTimeMillis()
 )
 
@@ -29,7 +30,11 @@ data class BackupSummary(
      *  widget binding can't survive being copied to a different install
      *  (or even a fresh reinstall of the same app), the caller should tell
      *  the person they'll need to re-pick it in Settings. */
-    val widgetNeedsRepick: Boolean
+    val widgetNeedsRepick: Boolean,
+    /** Name of the snapshot directory holding the state from *before* this
+     *  restore, so it can be undone from Settings. Null if nothing needed
+     *  saving (fresh install with no data). */
+    val previousStateSnapshot: String? = null
 )
 
 /** Thrown when [BackupRepository.import] is given a file that isn't a
@@ -39,31 +44,38 @@ data class BackupSummary(
 class InvalidBackupException(message: String) : Exception(message)
 
 /**
- * Exports/imports everything the app knows about — notes (including
- * embedded drawings, which are already just base64 inside each Note),
- * every Magic Settings effect, and the actual bytes of every photo/icon
+ * Exports/imports everything the app knows about — notes, every Magic
+ * Settings effect, drawings, and the actual bytes of every photo/icon
  * override those effects reference — as one self-contained ZIP file.
  *
- * The point of bundling the *actual bytes* of referenced media (lock
- * background, home-screen wallpaper, Notes-icon override, decoy app icon
- * overrides) rather than just the JSON that points at them: those paths
- * live under this install's private `filesDir`, which is wiped on
- * uninstall and doesn't exist at all on a different device. A backup that
- * only copied the JSON would "restore" successfully but silently lose
- * every custom photo. Notes themselves need no separate media handling —
- * drawings are already embedded as base64 directly in Note.drawingPngBase64.
+ * Restoring is still a full replace, not a merge. What changed is that it is
+ * now *all or nothing*:
  *
- * Restoring is a full replace, not a merge: it's meant for "get back to
- * exactly what this backup captured", most commonly right after a fresh
- * install. Anything created since the backup was made is discarded in
- * favor of what's in the file.
+ * 1. Every entry is streamed into a staging directory and validated first.
+ *    Nothing in the live app is touched until the whole backup has been read
+ *    and its notes have parsed.
+ * 2. The current state is copied into a timestamped snapshot
+ *    (`filesDir/restore_snapshots/…`) before anything is replaced, so a
+ *    restore can be undone from Settings.
+ * 3. Only then are the files swapped in, drawings and media first and the
+ *    JSON last, so the JSON never points at a file that isn't there yet.
+ *
+ * Entry names coming out of the zip are never used as paths: media is stored
+ * under a content hash, and drawing entries must match a strict pattern. A
+ * hand-made or hostile zip therefore cannot write outside the app's own
+ * directories (previously a `../` in an entry name could).
  */
 class BackupRepository(
     private val notesRepo: NotesRepository,
     private val magicRepo: MagicRepository,
-    private val themeRepo: ThemeRepository
+    private val themeRepo: ThemeRepository,
+    private val filesDir: File = magicRepo.mediaDir.parentFile ?: magicRepo.mediaDir
 ) {
-    private val json = Json { ignoreUnknownKeys = true; prettyPrint = true }
+    private val json = Json { ignoreUnknownKeys = true }
+    private val drawingsDir: File get() = File(filesDir, DrawingStore.DRAWINGS_DIR)
+    private val snapshotsDir: File get() = File(filesDir, SNAPSHOTS_DIR)
+
+    // ---- Export ------------------------------------------------------
 
     suspend fun export(output: OutputStream) = withContext(Dispatchers.IO) {
         val notes = notesRepo.loadAll()
@@ -94,65 +106,188 @@ class BackupRepository(
             }
             for (path in mediaPaths) {
                 val file = File(path)
-                if (file.exists()) {
+                if (file.exists() && file.length() in 1..MAX_MEDIA_BYTES) {
                     writeEntry("media/${file.name}", file.readBytes())
                 }
+            }
+
+            // Drawings live outside notes.json now; carry their bytes too.
+            for (note in notes) {
+                val name = note.drawingFile ?: continue
+                val file = File(drawingsDir, name)
+                if (file.exists()) writeEntry("drawings/$name", file.readBytes())
             }
         }
     }
 
+    // ---- Import ------------------------------------------------------
+
     suspend fun import(input: InputStream): BackupSummary = withContext(Dispatchers.IO) {
-        var notes: List<Note>? = null
-        var store: MagicStore? = null
-        var themeMode: ThemeMode? = null
-        val mediaBytes = mutableMapOf<String, ByteArray>() // filename -> bytes
+        val staging = newWorkDir("restore_staging")
+        try {
+            val staged = stageZip(input, staging)
+            applyStaged(staged)
+        } finally {
+            // On failure nothing outside the staging directory was touched;
+            // on success everything was already copied out of it.
+            staging.deleteRecursively()
+        }
+    }
+
+    /** Restores the newest pre-restore snapshot, if there is one. */
+    suspend fun undoLastRestore(): BackupSummary = withContext(Dispatchers.IO) {
+        val snapshot = latestSnapshot() ?: throw InvalidBackupException("There's no earlier state saved to go back to.")
+        val staging = newWorkDir("restore_undo")
+        try {
+            val staged = StageDir(
+                notes = readStagedNotes(snapshot) ?: throw InvalidBackupException("That saved state is unreadable."),
+                store = readStagedStore(snapshot),
+                theme = readStagedTheme(snapshot),
+                media = copyDir(File(snapshot, "media"), File(staging, "media")),
+                drawings = copyDir(File(snapshot, "drawings"), File(staging, "drawings"))
+            )
+            applyStaged(staged)
+        } finally {
+            staging.deleteRecursively()
+        }
+    }
+
+    fun hasSnapshot(): Boolean = latestSnapshot() != null
+
+    // ---- Staging -----------------------------------------------------
+
+    private data class StageDir(
+        val notes: List<Note>,
+        val store: MagicStore?,
+        val theme: ThemeMode?,
+        val media: Map<String, File>,
+        val drawings: Map<String, File>
+    )
+
+    /**
+     * Reads the zip into [staging] and validates it. Returns the parsed notes,
+     * store and the staged file maps. Throws [InvalidBackupException] for
+     * anything that isn't a backup this app wrote.
+     */
+    private fun stageZip(input: InputStream, staging: File): StageDir {
+        val mediaDir = File(staging, "media").apply { mkdirs() }
+        val drawingsOut = File(staging, "drawings").apply { mkdirs() }
+        val mediaIndex = mutableMapOf<String, File>()
+        var totalBytes = 0L
 
         ZipInputStream(input).use { zip ->
             var entry: ZipEntry? = zip.nextEntry
             while (entry != null) {
-                val name = entry.name
+                val rawName = entry.name
                 if (!entry.isDirectory) {
-                    val bytes = zip.readBytes()
+                    val safe = rawName.replace('\\', '/')
                     when {
-                        name == "notes.json" ->
-                            notes = runCatching { json.decodeFromString<List<Note>>(String(bytes)) }.getOrNull()
-                        name == "magic_store.json" ->
-                            store = runCatching { json.decodeFromString<MagicStore>(String(bytes)) }.getOrNull()
-                        name == "theme.json" -> {
-                            val map = runCatching { json.decodeFromString<Map<String, String>>(String(bytes)) }.getOrNull()
-                            themeMode = map?.get("mode")?.let { runCatching { ThemeMode.valueOf(it) }.getOrNull() }
+                        safe == "notes.json" -> streamTo(zip, File(staging, "notes.json"), MAX_JSON_BYTES)
+                        safe == "magic_store.json" -> streamTo(zip, File(staging, "magic_store.json"), MAX_JSON_BYTES)
+                        safe == "theme.json" -> streamTo(zip, File(staging, "theme.json"), MAX_JSON_BYTES)
+                        safe.startsWith("media/") -> {
+                            val original = safe.removePrefix("media/")
+                            val temp = File(mediaDir, "entry_${mediaIndex.size}_${System.nanoTime()}")
+                            streamTo(zip, temp, MAX_MEDIA_BYTES)
+                            totalBytes += temp.length()
+                            if (original.isNotBlank() && temp.length() > 0) {
+                                // Store under a content hash so two different
+                                // files that happen to share a name can't
+                                // overwrite each other, and so a name from the
+                                // zip can never decide the destination path.
+                                val stored = File(mediaDir, hashNameFor(original, temp))
+                                if (temp.renameTo(stored) || temp.copyTo(stored, overwrite = true).exists()) {
+                                    temp.delete()
+                                    mediaIndex[original] = stored
+                                }
+                            } else {
+                                temp.delete()
+                            }
                         }
-                        name.startsWith("media/") -> mediaBytes[name.removePrefix("media/")] = bytes
-                        // manifest.json is read but unused for now — reserved
-                        // for a future formatVersion migration check.
+                        safe.startsWith("drawings/") -> {
+                            val name = safe.removePrefix("drawings/")
+                            if (DRAWING_NAME.matches(name)) {
+                                streamTo(zip, File(drawingsOut, name), MAX_MEDIA_BYTES)
+                            }
+                        }
+                        // manifest.json and anything else: ignored.
+                    }
+                    if (totalBytes > MAX_TOTAL_BYTES) {
+                        throw InvalidBackupException("That backup is too large to restore.")
                     }
                 }
                 zip.closeEntry()
                 entry = zip.nextEntry
             }
         }
+        return finishStaging(staging, mediaIndex)
+    }
 
-        // notes.json missing/unparsable means this either isn't one of our
-        // backups or the file is corrupted — refuse rather than silently
-        // wiping the person's real notes with an empty list.
-        val restoredNotes = notes ?: throw InvalidBackupException(
-            "That file doesn't look like a N.list backup — nothing was restored."
-        )
+    private fun finishStaging(staging: File, mediaIndex: Map<String, File>): StageDir {
+        val notes = readStagedNotes(staging)
+            ?: throw InvalidBackupException("That file doesn't look like a N.list backup — nothing was restored.")
+        val store = readStagedStore(staging)
+        val theme = readStagedTheme(staging)
+        val media = mediaIndex
+        val drawings = File(staging, "drawings").listFiles()?.associateBy { it.name } ?: emptyMap()
+        return StageDir(notes, store, theme, media, drawings)
+    }
 
-        // Copy every referenced media file into THIS install's own media
-        // directory (never trust the paths baked into the backup itself —
-        // they belonged to a different install) and rewrite the store's
-        // path fields to point at the new locations.
-        val remappedByFilename = mutableMapOf<String, String>()
-        for ((filename, bytes) in mediaBytes) {
-            val dest = File(magicRepo.mediaDir, filename)
-            dest.writeBytes(bytes)
-            remappedByFilename[filename] = dest.absolutePath
+    private fun readStagedNotes(dir: File): List<Note>? {
+        val f = File(dir, "notes.json")
+        if (!f.exists()) return null
+        return runCatching { json.decodeFromString<List<Note>>(f.readText()) }.getOrNull()
+    }
+
+    private fun readStagedStore(dir: File): MagicStore? {
+        val f = File(dir, "magic_store.json")
+        if (!f.exists()) return null
+        return runCatching { json.decodeFromString<MagicStore>(f.readText()) }.getOrNull()
+    }
+
+    private fun readStagedTheme(dir: File): ThemeMode? {
+        val f = File(dir, "theme_mode.txt")
+        if (f.exists()) return runCatching { ThemeMode.valueOf(f.readText().trim()) }.getOrNull()
+        val legacy = File(dir, "theme.json")
+        if (!legacy.exists()) return null
+        return runCatching {
+            val map = json.decodeFromString<Map<String, String>>(legacy.readText())
+            map["mode"]?.let { ThemeMode.valueOf(it) }
+        }.getOrNull()
+    }
+
+    // ---- Apply -------------------------------------------------------
+
+    /**
+     * Replaces the live data with [staged]. The current state is snapshotted
+     * first; drawings and media are written before the JSON that references
+     * them.
+     */
+    private suspend fun applyStaged(staged: StageDir): BackupSummary {
+        val snapshotName = snapshotCurrentState()
+
+        // 1. Drawings.
+        drawingsDir.mkdirs()
+        for ((name, file) in staged.drawings) {
+            if (!DRAWING_NAME.matches(name)) continue
+            runCatching { file.copyTo(File(drawingsDir, name), overwrite = true) }
+            DrawingImages.forget(name)
         }
-        fun remap(path: String?): String? = path?.let { p -> remappedByFilename[File(p).name] ?: p }
 
-        val hadWidget = store?.homeWidgetProvider != null && (store?.homeWidgetId ?: -1) >= 0
-        val restoredStore = (store ?: MagicStore()).let { s ->
+        // 2. Media, and the store's paths pointed at this install.
+        magicRepo.mediaDir.mkdirs()
+        val remappedByOriginalName = mutableMapOf<String, String>()
+        for ((original, stagedFile) in staged.media) {
+            val dest = File(magicRepo.mediaDir, stagedFile.name)
+            runCatching { stagedFile.copyTo(dest, overwrite = true) }
+            remappedByOriginalName[original] = dest.absolutePath
+        }
+
+        val hadWidget = staged.store?.homeWidgetProvider != null && (staged.store?.homeWidgetId ?: -1) >= 0
+        val restoredStore = (staged.store ?: MagicStore()).let { s ->
+            fun remap(path: String?): String? = path?.let { p ->
+                remappedByOriginalName[File(p).name] ?: p
+            }
             s.copy(
                 lockBackgroundPath = remap(s.lockBackgroundPath),
                 homeWallpaperPath = remap(s.homeWallpaperPath),
@@ -168,14 +303,110 @@ class BackupRepository(
             )
         }
 
-        notesRepo.replaceAll(restoredNotes)
-        magicRepo.save(restoredStore)
-        themeMode?.let { themeRepo.save(it) }
+        // 3. JSON last: notes, then magic store, then theme.
+        val notesBytes = json.encodeToString(staged.notes).toByteArray()
+        if (!SafeFile.writeAtomically(File(filesDir, "notes.json"), notesBytes)) {
+            throw InvalidBackupException("Couldn't write the restored notes to storage.")
+        }
+        if (!SafeFile.writeTextAtomically(File(filesDir, "magic_store.json"), json.encodeToString(restoredStore))) {
+            throw InvalidBackupException("Couldn't write the restored settings to storage.")
+        }
+        staged.theme?.let { runCatching { themeRepo.save(it) } }
 
-        BackupSummary(
-            noteCount = restoredNotes.size,
+        // The repository's in-memory list is authoritative, so it has to be
+        // re-read from the file that was just written.
+        notesRepo.reload()
+
+        return BackupSummary(
+            noteCount = staged.notes.size,
             effectCount = restoredStore.effects.size,
-            widgetNeedsRepick = hadWidget
+            widgetNeedsRepick = hadWidget,
+            previousStateSnapshot = snapshotName
         )
+    }
+
+    /**
+     * Copies the current notes/settings/media/drawings into a timestamped
+     * snapshot directory. Keeps the newest [MAX_SNAPSHOTS]. Returns its name,
+     * or null when there was nothing worth keeping.
+     */
+    private fun snapshotCurrentState(): String? {
+        val notesFile = File(filesDir, "notes.json")
+        val storeFile = File(filesDir, "magic_store.json")
+        val themeFile = File(filesDir, "theme_mode.txt")
+        val hasData = (notesFile.exists() && notesFile.length() > 2) ||
+            (storeFile.exists() && storeFile.length() > 2) ||
+            (drawingsDir.exists() && (drawingsDir.list()?.isNotEmpty() == true))
+        if (!hasData) return null
+
+        val name = "restore_${System.currentTimeMillis()}"
+        val dir = File(snapshotsDir, name).apply { mkdirs() }
+        runCatching { if (notesFile.exists()) notesFile.copyTo(File(dir, "notes.json"), overwrite = true) }
+        runCatching { if (storeFile.exists()) storeFile.copyTo(File(dir, "magic_store.json"), overwrite = true) }
+        runCatching { if (themeFile.exists()) themeFile.copyTo(File(dir, "theme_mode.txt"), overwrite = true) }
+        copyDir(magicRepo.mediaDir, File(dir, "media"))
+        copyDir(drawingsDir, File(dir, "drawings"))
+        pruneSnapshots()
+        return name
+    }
+
+    private fun latestSnapshot(): File? =
+        snapshotsDir.listFiles()?.filter { it.isDirectory }?.maxByOrNull { it.name }?.takeIf {
+            File(it, "notes.json").exists()
+        }
+
+    private fun pruneSnapshots() {
+        val all = snapshotsDir.listFiles()?.filter { it.isDirectory }?.sortedByDescending { it.name } ?: return
+        all.drop(MAX_SNAPSHOTS).forEach { runCatching { it.deleteRecursively() } }
+    }
+
+    // ---- Small helpers ----------------------------------------------
+
+    private fun newWorkDir(prefix: String): File =
+        File(filesDir, "${prefix}_${System.currentTimeMillis()}").apply { mkdirs() }
+
+    private fun copyDir(from: File, to: File): Map<String, File> {
+        if (!from.exists()) return emptyMap()
+        to.mkdirs()
+        val out = mutableMapOf<String, File>()
+        from.listFiles()?.filter { it.isFile }?.forEach { f ->
+            val dest = File(to, f.name)
+            runCatching { f.copyTo(dest, overwrite = true) }
+            out[f.name] = dest
+        }
+        return out
+    }
+
+    /** Streams the current zip entry into [target], aborting past [limit]. */
+    private fun streamTo(zip: ZipInputStream, target: File, limit: Long): Long {
+        var written = 0L
+        target.outputStream().use { out ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val read = zip.read(buffer)
+                if (read <= 0) break
+                written += read
+                if (written > limit) throw InvalidBackupException("That backup contains a file that is too large to restore.")
+                out.write(buffer, 0, read)
+            }
+            out.flush()
+        }
+        return written
+    }
+
+    private fun hashNameFor(originalName: String, file: File): String {
+        val ext = originalName.substringAfterLast('.', "").takeIf { it.length in 1..5 && it.all { c -> c.isLetterOrDigit() } }
+        val digest = MessageDigest.getInstance("SHA-256").digest(file.readBytes())
+        val hex = digest.joinToString("") { "%02x".format(it) }.take(16)
+        return if (ext != null) "$hex.$ext" else hex
+    }
+
+    companion object {
+        private const val SNAPSHOTS_DIR = "restore_snapshots"
+        private const val MAX_SNAPSHOTS = 3
+        private const val MAX_JSON_BYTES = 128L * 1024 * 1024
+        private const val MAX_MEDIA_BYTES = 64L * 1024 * 1024
+        private const val MAX_TOTAL_BYTES = 512L * 1024 * 1024
+        private val DRAWING_NAME = Regex("^[A-Za-z0-9._-]{1,120}\\.png$")
     }
 }

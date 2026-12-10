@@ -3,7 +3,12 @@ package com.notesapp.offline.ui
 import android.graphics.Bitmap
 import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Paint as AndroidPaint
-import android.util.Base64
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.layout.onSizeChanged
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -56,7 +61,22 @@ import com.notesapp.offline.ui.theme.BlobTeal
 import com.notesapp.offline.ui.theme.BlobViolet
 import java.io.ByteArrayOutputStream
 
-private data class DrawnStroke(val points: List<Offset>, val color: Color, val widthPx: Float)
+/**
+ * One committed stroke. Its Compose [Path] is built once, lazily, and reused
+ * for every frame it is on screen — the canvas used to rebuild a Path for
+ * every stroke on every frame, which is what made a drawing with a few hundred
+ * strokes start to lag while drawing on top of it.
+ */
+private class DrawnStroke(val points: List<Offset>, val color: Color, val widthPx: Float) {
+    val path: Path by lazy {
+        Path().apply {
+            if (points.size >= 2) {
+                moveTo(points.first().x, points.first().y)
+                for (i in 1 until points.size) lineTo(points[i].x, points[i].y)
+            }
+        }
+    }
+}
 
 private val palette = listOf(
     Color.White,
@@ -75,16 +95,16 @@ private val palette = listOf(
     Color(0xFFA3A3A3)
 )
 
-private fun decodeBitmap(base64: String) = runCatching {
-    val bytes = Base64.decode(base64, Base64.NO_WRAP)
-    android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+private fun decodeBitmap(bytes: ByteArray?) = runCatching {
+    if (bytes == null || bytes.isEmpty()) null
+    else android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
 }.getOrNull()
 
 @Composable
 fun DrawingScreen(
-    initialPngBase64: String?,
+    initialDrawingBytes: ByteArray?,
     isDarkTheme: Boolean,
-    onSave: (String?) -> Unit,
+    onSave: (ByteArray?) -> Unit,
     onBack: () -> Unit
 ) {
     val bgColor = if (isDarkTheme) Color.Black else Color.White
@@ -94,7 +114,19 @@ fun DrawingScreen(
     val strokes = remember { mutableStateOf(emptyList<DrawnStroke>()) }
     val redoStack = remember { mutableStateOf(emptyList<DrawnStroke>()) }
     var backgroundCleared by remember { mutableStateOf(false) }
-    val backgroundBitmap = remember(initialPngBase64) { initialPngBase64?.let { decodeBitmap(it) } }
+    val scope = rememberCoroutineScope()
+    var saving by remember { mutableStateOf(false) }
+
+    // Decoding a full-screen photo used to happen inline in composition, on
+    // the main thread, which is a visible stall when opening a sketch.
+    var backgroundBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(initialDrawingBytes) {
+        backgroundBitmap = if (initialDrawingBytes == null || initialDrawingBytes.isEmpty()) {
+            null
+        } else {
+            withContext(Dispatchers.Default) { decodeBitmap(initialDrawingBytes) }
+        }
+    }
 
     var currentColor by remember { mutableStateOf(if (isDarkTheme) Color.White else Color.Black) }
     var brushSize by remember { mutableFloatStateOf(8f) }
@@ -107,21 +139,31 @@ fun DrawingScreen(
     // the note goes back to having no drawing at all rather than a solid
     // blank thumbnail that still displays a preview.
     fun saveAndExit() {
+        if (saving) return
         val hasContent = strokes.value.isNotEmpty() || (!backgroundCleared && backgroundBitmap != null)
         if (!hasContent) {
             onSave(null)
             return
         }
         if (strokes.value.isEmpty() && !backgroundCleared) {
-            onSave(initialPngBase64)
+            // Nothing changed — hand back the same bytes we were given.
+            onSave(initialDrawingBytes)
             return
         }
-        val bitmap = rasterize(
-            strokes = strokes.value,
-            size = canvasSizePx,
-            background = if (backgroundCleared) null else backgroundBitmap
-        )
-        onSave(bitmapToBase64(bitmap))
+        // Rasterising and PNG-encoding a full-screen bitmap is tens of
+        // milliseconds of work; it used to run on the main thread inside the
+        // tap handler, which is a guaranteed visible hitch on a big sketch.
+        saving = true
+        val snapshot = strokes.value
+        val size = canvasSizePx
+        val background = if (backgroundCleared) null else backgroundBitmap
+        scope.launch {
+            val bytes = withContext(Dispatchers.Default) {
+                val bitmap = rasterize(strokes = snapshot, size = size, background = background)
+                bitmapToPng(bitmap)
+            }
+            onSave(bytes)
+        }
     }
 
     Column(
@@ -179,6 +221,7 @@ fun DrawingScreen(
                 .fillMaxWidth()
                 .weight(1f)
                 .background(bgColor)
+                .onSizeChanged { canvasSizePx = Offset(it.width.toFloat(), it.height.toFloat()) }
                 .pointerInput(Unit) {
                     var current = mutableListOf<Offset>()
                     detectDragGestures(
@@ -201,23 +244,19 @@ fun DrawingScreen(
                     )
                 }
         ) {
-            if (!backgroundCleared && backgroundBitmap != null) {
+            val visibleBackground = if (backgroundCleared) null else backgroundBitmap
+            if (visibleBackground != null) {
                 Image(
-                    bitmap = backgroundBitmap.asImageBitmap(),
+                    bitmap = visibleBackground.asImageBitmap(),
                     contentDescription = null,
                     modifier = Modifier.fillMaxSize()
                 )
             }
             Canvas(modifier = Modifier.fillMaxSize()) {
-                canvasSizePx = Offset(size.width, size.height)
                 strokes.value.forEach { stroke ->
                     if (stroke.points.size < 2) return@forEach
-                    val path = Path().apply {
-                        moveTo(stroke.points.first().x, stroke.points.first().y)
-                        stroke.points.drop(1).forEach { lineTo(it.x, it.y) }
-                    }
                     drawPath(
-                        path = path,
+                        path = stroke.path,
                         color = stroke.color,
                         style = Stroke(width = stroke.widthPx, cap = StrokeCap.Round, join = StrokeJoin.Round)
                     )
@@ -313,10 +352,10 @@ private fun rasterize(strokes: List<DrawnStroke>, size: Offset, background: Bitm
     return bitmap
 }
 
-private fun bitmapToBase64(bitmap: Bitmap): String {
+private fun bitmapToPng(bitmap: Bitmap): ByteArray {
     val stream = ByteArrayOutputStream()
     bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)
-    return Base64.encodeToString(stream.toByteArray(), Base64.NO_WRAP)
+    return stream.toByteArray()
 }
 
 // --- Small hand-drawn icons, avoiding any external icon-library risk ---

@@ -4,6 +4,9 @@ import android.content.Context
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -24,7 +27,11 @@ class MagicRepository(context: Context) {
 
     private val json = Json { ignoreUnknownKeys = true; prettyPrint = true }
     private val file: File = File(context.filesDir, "magic_store.json")
-    private val tempFile: File = File(context.filesDir, "magic_store.json.tmp")
+    private val _saveError = MutableStateFlow<String?>(null)
+
+    /** Non-null when the last write failed, so Settings can say so instead of
+     *  pretending the change was stored. */
+    val saveError: StateFlow<String?> = _saveError.asStateFlow()
 
     /** Directory copied-in images (lock background, wallpaper, icon overrides) live in. */
     val mediaDir: File = File(context.filesDir, "magic_media").apply { mkdirs() }
@@ -63,6 +70,12 @@ class MagicRepository(context: Context) {
      *  created yet". Safe to call repeatedly: a no-op once all 4 types
      *  have at least one. */
     private fun MagicStore.withFixedEffects(): MagicStore {
+        // Once the first-run setup has happened, this never adds anything
+        // again — deleting the last Force List (or Multiple Outs) now sticks,
+        // instead of the deleted effect silently reappearing on the next load.
+        // [effectsSeeded] is set the first time this runs, so an install that
+        // already has effects is simply marked as seeded without changing them.
+        if (effectsSeeded) return this
         val required = listOf(
             EffectType.LIST to EffectNames.FORCE_LIST,
             EffectType.WORD to EffectNames.MULTIPLE_OUTS,
@@ -70,9 +83,9 @@ class MagicRepository(context: Context) {
             EffectType.INJECT_SUM to EffectNames.MATH
         )
         val missing = required.filter { (type, _) -> effects.none { it.type == type } }
-        if (missing.isEmpty()) return this
+        if (missing.isEmpty()) return copy(effectsSeeded = true)
         val created = missing.map { (type, name) -> MagicEffect(name = name, type = type) }
-        return copy(effects = effects + created)
+        return copy(effects = effects + created, effectsSeeded = true)
     }
 
     suspend fun load(): MagicStore = withContext(Dispatchers.IO) {
@@ -105,9 +118,11 @@ class MagicRepository(context: Context) {
             // they're ever worth a manual look), and importantly: nothing
             // below touches that renamed copy, so it isn't at risk of
             // being overwritten by whatever gets saved next.
-            runCatching {
-                file.copyTo(File(file.parentFile, "magic_store.corrupt.json"), overwrite = true)
-            }
+            // Numbered, never overwritten: a second corruption can't destroy
+            // the first one's rescue copy. The file is moved, not copied, so
+            // there is no stale unparsable file left for the next save to
+            // replace either.
+            SafeFile.quarantineCorrupt(file, "magic_store.corrupt")
             MagicStore()
         }
     }
@@ -123,8 +138,11 @@ class MagicRepository(context: Context) {
         // separate temp file first and only then renaming it over the
         // original means the real file is always either the complete old
         // version or the complete new version — never a partial one.
-        tempFile.writeText(json.encodeToString(store))
-        tempFile.renameTo(file)
+        if (!SafeFile.writeTextAtomically(file, json.encodeToString(store))) {
+            _saveError.value = "Couldn't save Magic Settings."
+        } else {
+            _saveError.value = null
+        }
     }
 
     suspend fun updateEffect(effect: MagicEffect) = withContext(Dispatchers.IO) {
@@ -155,8 +173,13 @@ class MagicRepository(context: Context) {
      *  entries. */
     suspend fun deleteEffect(effectId: String) = withContext(Dispatchers.IO) {
         mutex.withLock {
-            val store = loadLocked()
-            saveLocked(store.copy(effects = store.effects.filterNot { it.id == effectId }))
+            val store = loadLocked().withFixedEffects()
+            saveLocked(
+                store.copy(
+                    effects = store.effects.filterNot { it.id == effectId },
+                    effectsSeeded = true
+                )
+            )
         }
     }
 

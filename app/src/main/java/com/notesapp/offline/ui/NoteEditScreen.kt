@@ -42,6 +42,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -77,8 +78,11 @@ import com.notesapp.offline.data.CovertTypingConfig
 import com.notesapp.offline.data.CovertTypingEngine
 import com.notesapp.offline.data.DeletePeekConfig
 import com.notesapp.offline.data.DeletePeekMemory
+import com.notesapp.offline.data.DrawingImages
+import com.notesapp.offline.data.DrawingStore
 import com.notesapp.offline.data.EffectType
 import com.notesapp.offline.data.InjectApiClient
+import com.notesapp.offline.data.InjectOutbox
 import com.notesapp.offline.data.MagicEffect
 import com.notesapp.offline.data.MagicRepository
 import com.notesapp.offline.data.MathEquationEngine
@@ -157,7 +161,7 @@ fun NoteEditScreen(
     // trigger (proximity/volume) fires per note session.
 
     fun isEmpty(note: Note) =
-        note.title.isBlank() && note.body.isBlank() && note.checklist.isEmpty() && note.drawingPngBase64 == null
+        note.title.isBlank() && note.body.isBlank() && note.checklist.isEmpty() && !note.isDrawing
 
     fun persist(note: Note) {
         current = note
@@ -193,6 +197,30 @@ fun NoteEditScreen(
     var injectModeOn by remember(noteId) { mutableStateOf(false) }
     var mathPeekOn by remember(noteId) { mutableStateOf(false) }
     var titleBeforeMathPeek by remember(noteId) { mutableStateOf<String?>(null) }
+    // Delete Peek's push half needs the notification permission on Android
+    // 13+; if it isn't granted, say so once instead of posting nothing.
+    var notificationsBlocked by remember(noteId) { mutableStateOf(false) }
+    var drawingBitmap by remember(noteId) { mutableStateOf<android.graphics.Bitmap?>(null) }
+
+    val failedSends by InjectOutbox.shared.failed.collectAsState()
+    val injectValueMissing by InjectRevealStatus.valueMissing.collectAsState()
+
+    // A word captured in a previous note must not be re-sent from this one.
+    LaunchedEffect(noteId) {
+        DeletePeekMemory.clearAll()
+        InjectRevealStatus.clear()
+    }
+
+    // Decode the drawing once, off the main thread, whenever the note's
+    // drawing changes — instead of decoding a base64 blob inside composition.
+    LaunchedEffect(current.drawingFile, current.drawingPngBase64) {
+        val name = current.drawingFile
+        drawingBitmap = if (name != null) {
+            DrawingImages.load(DrawingStore.dirOf(context).resolve(name), reqWidth = 1000)
+        } else {
+            DrawingImages.decodeBase64(current.drawingPngBase64)
+        }
+    }
 
     LaunchedEffect(noteId) {
         val store = magicRepo.load()
@@ -228,7 +256,7 @@ fun NoteEditScreen(
                 onWordCaptured = { secretWord ->
                     val url = apiUrl
                     if (covertConfig.sendToInject && injectModeOn && !url.isNullOrBlank()) {
-                        scope.launch { injectApiClient.sendValue(url, secretWord) }
+                        InjectOutbox.shared.send(url, secretWord, "Covert word")
                     }
                 }
             )
@@ -264,7 +292,7 @@ fun NoteEditScreen(
         // instead of sending a meaningless "0".
         if (values.isEmpty()) return
         val total = MathEquationEngine.evaluate(fx.mathEquation, values) ?: return
-        scope.launch { injectApiClient.sendValue(url, total.toString()) }
+        InjectOutbox.shared.send(url, total.toString(), "Math total")
     }
 
     fun sendPeek() {
@@ -273,7 +301,7 @@ fun NoteEditScreen(
         if (!injectModeOn || url.isNullOrBlank() || !fx.injectSendOn) return
         val value = latestBody.trim()
         if (value.isBlank()) return
-        scope.launch { injectApiClient.sendValue(url, value) }
+        InjectOutbox.shared.send(url, value, "Peek")
     }
 
     fun sendWord() {
@@ -282,20 +310,23 @@ fun NoteEditScreen(
         if (!injectModeOn || url.isNullOrBlank()) return
         val value = latestBody.trim()
         if (value.isBlank()) return
-        scope.launch { injectApiClient.sendValue(url, value) }
+        InjectOutbox.shared.send(url, value, "Word")
     }
 
     fun sendDeletePeek() {
         if (!deletePeekConfig.enabled) return
-        val deletedWord = DeletePeekMemory.lastDeletedWord
+        // Takes the word and clears it, so the same deletion is never sent
+        // twice by a later trigger.
+        val deletedWord = DeletePeekMemory.takeDeletedWord()
         if (deletedWord.isBlank()) return
 
         if (deletePeekConfig.localPushNotification) {
-            DeletePeekMemory.showPushNotification(context, deletedWord)
+            val shown = DeletePeekMemory.showPushNotification(context, deletedWord)
+            if (!shown) notificationsBlocked = true
         }
         val url = apiUrl
         if (deletePeekConfig.sendToInject && injectModeOn && !url.isNullOrBlank()) {
-            scope.launch { injectApiClient.sendValue(url, deletedWord) }
+            InjectOutbox.shared.send(url, deletedWord, "Deleted word")
         }
     }
 
@@ -445,7 +476,7 @@ fun NoteEditScreen(
         val density = LocalDensity.current
         val maxImageHeight = 260.dp
         val minImageHeight = 64.dp
-        val imageHeight = if (current.drawingPngBase64 != null) {
+        val imageHeight = if (current.isDrawing) {
             with(density) {
                 val maxPx = maxImageHeight.toPx()
                 val minPx = minImageHeight.toPx()
@@ -453,14 +484,11 @@ fun NoteEditScreen(
             }
         } else 0.dp
 
-        var isAaExpanded by remember { mutableStateOf(false) }
-        var isPlusExpanded by remember { mutableStateOf(false) }
-        val dismissSubBars = {
-            if (isAaExpanded || isPlusExpanded) {
-                isAaExpanded = false
-                isPlusExpanded = false
-            }
-        }
+        // NOTE: the Aa/+ expansion state lives at the top of the composable
+        // (see isAaExpanded above). It used to be re-declared here, which
+        // shadowed the outer copy: the toolbar toggled the inner one while
+        // the back handler read the outer one, so back never collapsed the
+        // sub-bars.
 
         var textLayoutResult by remember { mutableStateOf<TextLayoutResult?>(null) }
         var textFieldTopInColumn by remember { mutableFloatStateOf(0f) }
@@ -532,10 +560,10 @@ fun NoteEditScreen(
                             value = current.title,
                             onValueChange = {
                                 dismissSubBars()
-                                if (current.title != it) {
-                                    val edit = computeTextEdit(current.title, it)
-                                    DeletePeekMemory.recordEdit(current.title, it, edit.start, edit.oldEnd, edit.newEnd)
-                                }
+                                // Title edits deliberately don't feed Delete Peek:
+                                // that effect is about what a spectator typed into
+                                // the note body, and a title deletion used to
+                                // overwrite the captured word.
                                 persist(current.copy(title = it))
                             },
                             singleLine = true,
@@ -545,9 +573,8 @@ fun NoteEditScreen(
                         )
                     }
 
-                    current.drawingPngBase64?.let { b64 ->
-                        val bmp = remember(b64) { decodeBase64ToBitmap(b64) }
-                        if (bmp != null) {
+                    drawingBitmap?.let { bmp ->
+                        run {
                             Image(
                                 bitmap = bmp.asImageBitmap(),
                                 contentDescription = "Drawing",
@@ -674,6 +701,37 @@ fun NoteEditScreen(
                 },
                 modifier = Modifier.align(Alignment.BottomCenter)
             )
+
+            // Only ever visible when something actually went wrong: a send
+            // that failed after its retries, an Inject value that never
+            // arrived, or Delete Peek's push having no permission to post.
+            // Success is silent.
+            val statusText = when {
+                failedSends.isNotEmpty() -> "Not sent \u00B7 tap to retry"
+                injectValueMissing -> "Inject value didn't arrive"
+                notificationsBlocked -> "Notifications are off for Notes"
+                else -> null
+            }
+            if (statusText != null) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 92.dp, start = 16.dp, end = 16.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (isDarkTheme) Color(0xFF3A2222) else Color(0xFFFFE7E7))
+                        .clickable(enabled = failedSends.isNotEmpty()) {
+                            InjectOutbox.shared.retryAll()
+                        }
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = statusText,
+                        color = if (isDarkTheme) Color(0xFFFF9E9E) else Color(0xFF8A1F1F),
+                        fontSize = 12.sp
+                    )
+                }
+            }
         }
     }
 }
