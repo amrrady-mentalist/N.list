@@ -1,6 +1,7 @@
 package com.notesapp.offline
 
 import android.app.Activity
+import android.util.Base64
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.os.Bundle
@@ -64,7 +65,9 @@ import com.notesapp.offline.ui.NotesViewModelFactory
 import com.notesapp.offline.ui.VolumeTriggerBus
 import com.notesapp.offline.ui.theme.NotesNativeTheme
 import com.notesapp.offline.ui.theme.resolveDarkTheme
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Screen state machine for the whole app. Opens straight to List — the
@@ -131,6 +134,17 @@ class MainActivity : ComponentActivity() {
             if (VolumeTriggerBus.fire()) return true
         }
         return super.onKeyDown(keyCode, event)
+    }
+
+    /**
+     * Writes any pending note change before the app goes to the background.
+     * Notes are saved on a short debounce now (so typing never waits on the
+     * disk), which means the last fraction of a second of typing lives only in
+     * memory until this runs.
+     */
+    override fun onStop() {
+        super.onStop()
+        lifecycleScope.launch { notesRepo.flush() }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {        CrashLog.install(this)
@@ -233,29 +247,10 @@ private fun NotesApp(
     val lockScreenState by lockFlowViewModel.screen.collectAsState()
     val scope = rememberCoroutineScope()
 
-    // Immediately push any resolved note synchronously into NotesViewModel's memory cache
-    // so it is already present in the list and can be opened without delay or pop-in
-    DisposableEffect(lockFlowViewModel, notesViewModel) {
-        lockFlowViewModel.onNoteResolved = { note ->
-            notesViewModel.onNoteCreatedExternally(note)
-        }
-        onDispose {
-            lockFlowViewModel.onNoteResolved = null
-        }
-    }
-
-    LaunchedEffect(resolvedNote) {
-        resolvedNote?.let { note ->
-            notesViewModel.onNoteCreatedExternally(note)
-        }
-    }
-
-    // The lock flow writes notes straight to NotesRepository, bypassing
-    // NotesViewModel's in-memory cache (it can run before that ViewModel's
-    // ever loaded anything for this screen). Force a reload right when it
-    // hands control back, so a note an effect just created/updated is
-    // actually visible on the list instead of waiting for some unrelated
-    // trigger to refresh it.
+    // The lock flow and the list now share one source of truth (the
+    // repository's in-memory list), so a note an effect creates is already in
+    // the list by the time the lock flow hands control back. All that is left
+    // to do here is make sure anything pending reaches disk.
     LaunchedEffect(unlocked) {
         if (unlocked) notesViewModel.refresh()
     }
@@ -289,7 +284,7 @@ private fun NotesApp(
             val targetId = resolvedNoteId
             screen = if (targetId != null) {
                 val targetNote = resolvedNote?.takeIf { it.id == targetId } ?: notesViewModel.getNote(targetId)
-                if (targetNote != null && !targetNote.drawingPngBase64.isNullOrBlank()) {
+                if (targetNote != null && targetNote.isDrawing) {
                     Screen.Drawing(targetId)
                 } else {
                     Screen.Edit(targetId)
@@ -352,20 +347,33 @@ private fun NotesApp(
             )
         }
         is Screen.Drawing -> {
-            val note = notesViewModel.getNote(s.noteId) ?: resolvedNote?.takeIf { it.id == s.noteId }
-            DrawingScreen(
-                initialPngBase64 = note?.drawingPngBase64,
-                isDarkTheme = isDarkTheme,
-                onSave = { base64 ->
-                    notesViewModel.saveDrawing(s.noteId, base64)
-                    editVersion++ // force NoteEditScreen to re-read the fresh note on return
-                    screen = Screen.Edit(s.noteId)
-                },
-                onBack = {
-                    editVersion++
-                    screen = Screen.Edit(s.noteId)
+            var initialBytes by remember(s.noteId) { mutableStateOf<ByteArray?>(null) }
+            var bytesLoaded by remember(s.noteId) { mutableStateOf(false) }
+            LaunchedEffect(s.noteId) {
+                val note = notesViewModel.getNote(s.noteId)
+                val name = note?.drawingFile
+                initialBytes = withContext(Dispatchers.IO) {
+                    notesRepo.drawingBytes(name) ?: note?.drawingPngBase64?.let {
+                        runCatching { Base64.decode(it, Base64.NO_WRAP) }.getOrNull()
+                    }
                 }
-            )
+                bytesLoaded = true
+            }
+            if (bytesLoaded) {
+                DrawingScreen(
+                    initialDrawingBytes = initialBytes,
+                    isDarkTheme = isDarkTheme,
+                    onSave = { bytes ->
+                        notesViewModel.saveDrawing(s.noteId, bytes)
+                        editVersion++ // force NoteEditScreen to re-read the fresh note on return
+                        screen = Screen.Edit(s.noteId)
+                    },
+                    onBack = {
+                        editVersion++
+                        screen = Screen.Edit(s.noteId)
+                    }
+                )
+            }
         }
         is Screen.MagicSettings -> MagicSettingsScreen(
             repo = magicRepo,
@@ -437,9 +445,12 @@ private fun NotesApp(
 
             if (loadedOut) {
                 DrawingScreen(
-                    initialPngBase64 = initialPng,
+                    initialDrawingBytes = initialPng?.let {
+                        runCatching { Base64.decode(it, Base64.NO_WRAP) }.getOrNull()
+                    },
                     isDarkTheme = isDarkTheme,
-                    onSave = { base64 ->
+                    onSave = { bytes ->
+                        val base64 = bytes?.let { Base64.encodeToString(it, Base64.NO_WRAP) }
                         sketchScope.launch {
                             val store = magicRepo.load()
                             val fx = store.effects.firstOrNull { it.id == s.effectId }
