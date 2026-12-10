@@ -164,7 +164,11 @@ data class MagicStore(
     /** Covert Typing effect configuration. */
     val covertTyping: CovertTypingConfig = CovertTypingConfig(),
     /** Delete Peek effect configuration. */
-    val deletePeek: DeletePeekConfig = DeletePeekConfig()
+    val deletePeek: DeletePeekConfig = DeletePeekConfig(),
+    /** True once the first-run defaults (Force List, Multiple Outs, Peek,
+     *  Math) have been created. After that, deleting the last effect of a
+     *  type is permanent instead of being refilled on the next load. */
+    val effectsSeeded: Boolean = false
 ) {
     val activeEffect: MagicEffect? get() = effects.firstOrNull { it.id == activeEffectId }
 
